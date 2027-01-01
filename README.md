@@ -501,6 +501,21 @@ arm64, CPython 3.13.5). With window auto-scaling enabled the median stays
 2.39-2.40 us/step across max_window 512 and 2048, so the O(1) amortized
 contract holds as windows grow.
 
+### Sidecar HTTP Benchmark
+
+Sidecar HTTP throughput and latency (offline, in-process, stdlib only):
+`GET /health`, `GET /metrics`, `POST /events` and `GET /risks` are measured
+sequentially against `make_server` on port 0, reporting p50/p95/p99 latency
+and requests per second:
+
+```bash
+PYTHONPATH=src python3 benchmarks/sidecar_http_benchmark.py
+```
+
+The default run is bounded (200 requests per endpoint). Use `--iterations N`
+or `--duration SECONDS` to tune it, or run from an installed package without
+`PYTHONPATH=src`.
+
 ## Framework Integration
 
 SNAGLINE plugs into agent frameworks without becoming one. Six adapters ship in `src/snagline/adapters/`, all optional installs so the core stays zero-dependency:
