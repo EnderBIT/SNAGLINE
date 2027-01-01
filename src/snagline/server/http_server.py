@@ -187,19 +187,19 @@ _DRAIN_CHUNK_BYTES = 16_384
 # handler class via ``StreamRequestHandler.timeout``; stdlib converts a
 # stalled ``rfile.read(n)`` into a logged timeout and a closed connection.
 _DEFAULT_READ_TIMEOUT = 30.0
-# Every route the sidecar serves, across GET and POST. Distinguishes "this
-# method is not allowed on this route" (405, naming what is allowed) from "no
-# such route" (404) for methods other than GET/POST/HEAD (issue #433).
-_ROUTES = (
-    "/health",
-    "/metrics",
-    "/risks",
-    "/directive",
-    "/events",
-    "/hooks/claude-code",
-    "/episodes/end",
-)
-_ALLOWED_METHODS = "GET, HEAD, POST"
+# Every route the sidecar serves, mapped to the methods it accepts. Distinguishes
+# "this method is not allowed on this route" (405, naming what is allowed) from
+# "no such route" (404) for every method, including GET/POST/HEAD (issue #433).
+_ROUTES: dict[str, tuple[str, ...]] = {
+    "/health": ("GET", "HEAD"),
+    "/metrics": ("GET", "HEAD"),
+    "/risks": ("GET", "HEAD", "POST"),
+    "/directive": ("GET", "HEAD"),
+    "/events": ("POST",),
+    "/hooks/claude-code": ("POST",),
+    "/episodes/end": ("POST",),
+    "/security/eval": ("POST",),
+}
 
 
 def _escape_label(value: str) -> str:
@@ -855,6 +855,7 @@ def make_handler(
             self._route_get(head_only=True)
 
         def _route_get(self, *, head_only: bool) -> None:
+            split = urlsplit(self.path)
             # /health is deliberately open: a liveness probe (k8s, ELB, docker
             # healthcheck) generally cannot be taught to carry a shared secret,
             # and it reveals nothing but reachability.
@@ -863,7 +864,7 @@ def make_handler(
             # (/health?probe=1) used to miss this branch and land behind
             # the auth gate -- 401 from an endpoint meant to answer 200
             # for anything that can reach it.
-            if urlsplit(self.path).path == "/health":
+            if split.path == "/health":
                 self._respond(200, {"status": "ok"}, head_only=head_only)
                 return
             # Everything else is behind the token, including the 404 fallthrough
@@ -871,7 +872,11 @@ def make_handler(
             if not self._authorized():
                 self._respond(401, {"error": "unauthorized"}, head_only=head_only)
                 return
-            split = urlsplit(self.path)
+            method = "HEAD" if head_only else "GET"
+            allowed = _ROUTES.get(split.path)
+            if allowed is not None and method not in allowed:
+                self._method_not_allowed(head_only=head_only)
+                return
             if split.path == "/metrics":
                 self._serve_metrics(parse_qs(split.query), head_only=head_only)
             elif split.path == "/risks":
@@ -974,6 +979,15 @@ def make_handler(
                 self._discard_overcap_body(length)
                 self._respond(403, {"error": "cross-site request refused"})
                 return
+            # Route on the path component only (issue #241): self.path keeps
+            # any query string, so exact comparisons 404'd /events?batch=1
+            # and let /health?probe=1 fall through to the auth gate. The GET
+            # side already strips the query via urlsplit; POST now does too.
+            route = urlsplit(self.path).path
+            allowed = _ROUTES.get(route)
+            if allowed is not None and "POST" not in allowed:
+                self._method_not_allowed()
+                return
             # Parsed once, before any gate that needs to drain a body: a
             # malformed Content-Length answers 400 here and nothing below runs.
             length = self._parse_content_length()
@@ -1003,11 +1017,6 @@ def make_handler(
                 self._discard_overcap_body(length)
                 self._respond(413, {"error": "payload too large"})
                 return
-            # Route on the path component only (issue #241): self.path keeps
-            # any query string, so exact comparisons 404'd /events?batch=1
-            # and let /health?probe=1 fall through to the auth gate. The GET
-            # side already strips the query via urlsplit; POST now does too.
-            route = urlsplit(self.path).path
             if route == "/events":
                 self._post_events()
             elif route == "/hooks/claude-code":
@@ -1520,7 +1529,7 @@ def make_handler(
                 return
             return super().send_error(code, message, explain)
 
-        def _method_not_allowed(self) -> None:
+        def _method_not_allowed(self, *, head_only: bool = False) -> None:
             """Answer a route that exists but does not accept this method."""
             if not self._drain_body():
                 return
@@ -1529,15 +1538,16 @@ def make_handler(
             # an unauthenticated caller gets the same answer for every path so
             # the 405 cannot be used to probe which routes exist.
             if path != "/health" and not self._authorized():
-                self._respond(401, {"error": "unauthorized"})
+                self._respond(401, {"error": "unauthorized"}, head_only=head_only)
                 return
-            if path in _ROUTES:
+            allowed = _ROUTES.get(path)
+            if allowed is not None:
                 self.send_response(405)
-                self.send_header("Allow", _ALLOWED_METHODS)
+                self.send_header("Allow", ", ".join(allowed))
                 self.send_header("Content-Length", "0")
                 self.end_headers()
             else:
-                self._respond(404, {"error": "not found"})
+                self._respond(404, {"error": "not found"}, head_only=head_only)
 
         def _drain_body(self) -> bool:
             """Read and discard a declared request body before answering.
@@ -1555,6 +1565,8 @@ def make_handler(
                 return False
             if declared > 0:
                 self._discard_overcap_body(declared)
+            elif self._is_chunked():
+                self._drain_chunked_rest()
             return True
 
     _Handler.snagline_monitor = monitor
